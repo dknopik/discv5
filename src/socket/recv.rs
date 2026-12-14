@@ -2,7 +2,10 @@
 //!
 //! Every UDP packet passes a filter before being processed.
 
-use super::filter::{Filter, FilterConfig};
+use super::{
+    Ipv4Mapped,
+    filter::{Filter, FilterConfig},
+};
 use crate::{Executor, metrics::METRICS, node_info::NodeAddress, packet::*};
 use parking_lot::RwLock;
 use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
@@ -29,6 +32,8 @@ pub(crate) struct InboundPacket {
 /// An unrecognized frame received by the Recv handler.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnrecognizedFrame {
+    /// The address of the sender, as reported by the socket that received the frame. For IPv4
+    /// peers of a dual-stack IPv6 socket, this is their IPv4-mapped IPv6 address.
     pub src_address: SocketAddr,
     pub packet: Vec<u8>,
 }
@@ -52,6 +57,8 @@ pub(crate) struct RecvHandlerConfig {
     pub local_node_id: enr::NodeId,
     pub protocol_identity: ProtocolIdentity,
     pub expected_responses: Arc<RwLock<HashMap<SocketAddr, usize>>>,
+    /// How the IPv4-mapped source addresses reported by the sockets are treated.
+    pub ipv4_mapped: Ipv4Mapped,
 }
 
 /// The main task that handles inbound UDP packets.
@@ -70,6 +77,8 @@ pub(crate) struct RecvHandler {
     node_id: enr::NodeId,
     /// The protocol identity expected in received packets.
     protocol_identity: ProtocolIdentity,
+    /// How the IPv4-mapped source addresses reported by the sockets are treated.
+    ipv4_mapped: Ipv4Mapped,
     /// The channel to send the packet handler.
     handler: mpsc::Sender<RecvPacket>,
     /// Exit channel to shutdown the recv handler.
@@ -91,6 +100,7 @@ impl RecvHandler {
             local_node_id,
             protocol_identity,
             expected_responses,
+            ipv4_mapped,
         } = config;
 
         let filter_enabled = filter_config.enabled;
@@ -105,6 +115,7 @@ impl RecvHandler {
             filter: Filter::new(filter_config, ban_duration),
             node_id: local_node_id,
             protocol_identity,
+            ipv4_mapped,
             handler,
             exit,
         };
@@ -192,6 +203,28 @@ impl RecvHandler {
             v6_socket_addr.set_scope_id(0);
         }
 
+        // The address as the socket knows the peer, before it is converted below.
+        let socket_src_address = src_address;
+
+        // An IPv6 socket that is not restricted to IPv6 reports IPv4 peers using IPv4-mapped IPv6
+        // addresses. We never create such a socket ourselves, but one can be handed to us via
+        // `ListenConfig::FromSockets`.
+        //
+        // If it is our only socket, convert these to the IPv4 address they represent, so that the
+        // peer can be matched against the address advertised in its ENR. The send handler
+        // converts them back to send packets through this socket.
+        //
+        // This must not happen if there is an IPv4 socket as well, as the responses to an IPv4
+        // address are sent through it rather than the socket the peer contacted.
+        //
+        // An IPv6-only socket can not receive packets from IPv4 peers at all, so a mapped source
+        // address is not the IPv4 host it claims to be. Drop the packet, so that nothing from
+        // here on attributes it to that host.
+        let Some(src_address) = self.ipv4_mapped.source_addr(src_address) else {
+            trace!(%src_address, "Dropped packet with an IPv4-mapped source from an IPv6-only socket");
+            return;
+        };
+
         // Permit all expected responses
         let permitted = self.expected_responses.read().get(&src_address).is_some();
 
@@ -210,8 +243,10 @@ impl RecvHandler {
             Ok(p) => p,
             Err(e) => {
                 debug!(error = ?e, "Packet decoding failed"); // could not decode the packet, drop it
+                // Whoever processes the frame works with the socket directly, so it needs the
+                // address the socket knows the peer by.
                 let frame = UnrecognizedFrame {
-                    src_address,
+                    src_address: socket_src_address,
                     packet: recv_buffer[..length].to_vec(),
                 };
                 self.handler

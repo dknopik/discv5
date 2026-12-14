@@ -26,12 +26,19 @@ pub struct NonContactable {
 }
 
 impl NodeContact {
+    /// Creates a contact for the node with the given key at the given address.
     pub fn new(public_key: CombinedPublicKey, socket_addr: SocketAddr, enr: Option<Enr>) -> Self {
         NodeContact {
             public_key,
             socket_addr,
             enr,
         }
+    }
+
+    /// The same contact, with the address replaced by the one returned by `f`.
+    pub(crate) fn map_socket_addr(mut self, f: impl FnOnce(SocketAddr) -> SocketAddr) -> Self {
+        self.socket_addr = f(self.socket_addr);
+        self
     }
 
     pub fn node_id(&self) -> NodeId {

@@ -1,6 +1,9 @@
 //! This is a standalone task that encodes and sends Discv5 UDP packets
 use crate::{Executor, metrics::METRICS, node_info::NodeAddress, packet::*};
-use std::{net::SocketAddr, sync::Arc};
+use std::{
+    net::{SocketAddr, SocketAddrV6},
+    sync::Arc,
+};
 use tokio::{
     net::UdpSocket,
     sync::{mpsc, oneshot},
@@ -20,6 +23,9 @@ pub(crate) struct SendHandler {
     send_ipv4: Option<Arc<UdpSocket>>,
     /// The UDP send socket for IPv6.
     send_ipv6: Option<Arc<UdpSocket>>,
+    /// Whether the IPv6 socket is a dual-stack socket that is used to reach IPv4 peers, via their
+    /// IPv4-mapped IPv6 address. This is only the case if there is no IPv4 socket.
+    ipv4_via_ipv6: bool,
     /// The channel to respond to send requests.
     handler_recv: mpsc::Receiver<OutboundPacket>,
     /// Exit channel to shutdown the handler.
@@ -39,6 +45,7 @@ impl SendHandler {
         executor: Box<dyn Executor>,
         send_ipv4: Option<Arc<UdpSocket>>,
         send_ipv6: Option<Arc<UdpSocket>>,
+        ipv4_via_ipv6: bool,
     ) -> (mpsc::Sender<OutboundPacket>, oneshot::Sender<()>) {
         let (exit_send, exit) = oneshot::channel();
         let (handler_send, handler_recv) = mpsc::channel(30);
@@ -46,6 +53,7 @@ impl SendHandler {
         let mut send_handler = SendHandler {
             send_ipv4,
             send_ipv6,
+            ipv4_via_ipv6,
             handler_recv,
             exit,
         };
@@ -94,21 +102,16 @@ impl SendHandler {
     }
 
     async fn send(&self, encoded_packet: &[u8], socket_addr: &SocketAddr) -> Result<usize, Error> {
-        let socket = match socket_addr {
-            SocketAddr::V4(_) => {
-                if let Some(socket) = self.send_ipv4.as_ref() {
-                    socket
-                } else {
-                    return Err(Error::SocketMismatch);
-                }
+        let (socket, socket_addr) = match (socket_addr, &self.send_ipv4, &self.send_ipv6) {
+            (SocketAddr::V4(_), Some(socket), _) => (socket, *socket_addr),
+            (SocketAddr::V4(ipv4), None, Some(socket)) if self.ipv4_via_ipv6 => {
+                // The recv handler converts the IPv4-mapped addresses of a dual-stack socket to
+                // IPv4 addresses. Convert them back to send over that socket.
+                let mapped = SocketAddrV6::new(ipv4.ip().to_ipv6_mapped(), ipv4.port(), 0, 0);
+                (socket, mapped.into())
             }
-            SocketAddr::V6(_) => {
-                if let Some(socket) = self.send_ipv6.as_ref() {
-                    socket
-                } else {
-                    return Err(Error::SocketMismatch);
-                }
-            }
+            (SocketAddr::V6(_), _, Some(socket)) => (socket, *socket_addr),
+            _ => return Err(Error::SocketMismatch),
         };
 
         socket

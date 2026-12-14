@@ -820,3 +820,134 @@ async fn test_bucket_limits() {
     // Number of entries should be equal to `bucket_limit`.
     assert_eq!(discv5.kbuckets.read().iter_ref().count(), bucket_limit);
 }
+
+/// Binds an IPv6 socket that is not restricted to IPv6. Returns `None` if this is not supported
+/// by the host.
+#[cfg(feature = "libp2p")]
+fn dual_stack_socket() -> Option<tokio::net::UdpSocket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+
+    let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)).ok()?;
+    socket.set_only_v6(false).ok()?;
+    socket.set_nonblocking(true).ok()?;
+    let addr = std::net::SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0));
+    socket.bind(&addr.into()).ok()?;
+    tokio::net::UdpSocket::from_std(socket.into()).ok()
+}
+
+/// A node whose only socket is a dual-stack socket can send requests to an IPv4 peer given by its
+/// IPv4-mapped address.
+#[cfg(feature = "libp2p")]
+#[tokio::test]
+async fn test_request_enr_from_ipv4_mapped_address_over_dual_stack_socket() {
+    use std::{sync::Arc, time::Duration};
+
+    init();
+
+    let Some(dual_stack) = dual_stack_socket() else {
+        tracing::error!("Dual-stack sockets are not supported. Test won't be run.");
+        return;
+    };
+    let key = CombinedKey::generate_secp256k1();
+    let enr = Enr::builder().build(&key).unwrap();
+    let config = ConfigBuilder::new(ListenConfig::FromSockets {
+        ipv4: None,
+        ipv6: Some(Arc::new(dual_stack)),
+    })
+    .build();
+    let mut node = Discv5::new(enr, key, config).unwrap();
+    node.start().await.unwrap();
+
+    // The IPv4 peer, with a key that is known to libp2p as well.
+    let mut secret = [1; 32];
+    let peer_id = {
+        let secret_key = libp2p_identity::secp256k1::SecretKey::try_from_bytes(secret).unwrap();
+        let keypair = libp2p_identity::secp256k1::Keypair::from(secret_key);
+        libp2p_identity::PublicKey::from(keypair.public().clone()).to_peer_id()
+    };
+    let peer_key = CombinedKey::secp256k1_from_bytes(&mut secret).unwrap();
+    let peer_socket = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let peer_port = peer_socket.local_addr().unwrap().port();
+    let peer_enr = Enr::builder()
+        .ip4(Ipv4Addr::LOCALHOST)
+        .udp4(peer_port)
+        .build(&peer_key)
+        .unwrap();
+    let config = ConfigBuilder::new(ListenConfig::FromSockets {
+        ipv4: Some(Arc::new(peer_socket)),
+        ipv6: None,
+    })
+    .build();
+    let mut peer = Discv5::new(peer_enr.clone(), peer_key, config).unwrap();
+    peer.start().await.unwrap();
+
+    let multiaddr: multiaddr::Multiaddr =
+        format!("/ip6/::ffff:127.0.0.1/udp/{peer_port}/p2p/{peer_id}")
+            .parse()
+            .unwrap();
+    let enr = tokio::time::timeout(Duration::from_secs(10), node.request_enr(multiaddr))
+        .await
+        .expect("The request should not hang")
+        .unwrap();
+    assert_eq!(enr, peer_enr);
+}
+
+/// A node with a dual-stack socket next to an IPv4 socket sends requests to an IPv4 peer given by
+/// its IPv4-mapped address through the dual-stack socket, which is the socket such a peer is
+/// known to.
+#[cfg(feature = "libp2p")]
+#[tokio::test]
+async fn test_request_to_ipv4_mapped_address_uses_dual_stack_socket_next_to_ipv4_socket() {
+    use std::{net::SocketAddr, sync::Arc, time::Duration};
+
+    init();
+
+    let Some(dual_stack) = dual_stack_socket() else {
+        tracing::error!("Dual-stack sockets are not supported. Test won't be run.");
+        return;
+    };
+    let dual_stack_port = dual_stack.local_addr().unwrap().port();
+    let ipv4 = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let key = CombinedKey::generate_secp256k1();
+    let enr = Enr::builder().build(&key).unwrap();
+    let config = ConfigBuilder::new(ListenConfig::FromSockets {
+        ipv4: Some(Arc::new(ipv4)),
+        ipv6: Some(Arc::new(dual_stack)),
+    })
+    .build();
+    let mut node = Discv5::new(enr, key, config).unwrap();
+    node.start().await.unwrap();
+
+    // The IPv4 peer. It merely observes which socket the request is sent from.
+    let peer_id = {
+        let secret_key = libp2p_identity::secp256k1::SecretKey::try_from_bytes([1; 32]).unwrap();
+        let keypair = libp2p_identity::secp256k1::Keypair::from(secret_key);
+        libp2p_identity::PublicKey::from(keypair.public().clone()).to_peer_id()
+    };
+    let peer_socket = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let peer_port = peer_socket.local_addr().unwrap().port();
+
+    let multiaddr: multiaddr::Multiaddr =
+        format!("/ip6/::ffff:127.0.0.1/udp/{peer_port}/p2p/{peer_id}")
+            .parse()
+            .unwrap();
+    let request = tokio::spawn(node.request_enr(multiaddr));
+
+    let mut buffer = [0; 1280];
+    let (_, from) =
+        tokio::time::timeout(Duration::from_secs(10), peer_socket.recv_from(&mut buffer))
+            .await
+            .expect("The request should be sent")
+            .unwrap();
+    assert_eq!(
+        from,
+        SocketAddr::from((Ipv4Addr::LOCALHOST, dual_stack_port))
+    );
+    request.abort();
+}

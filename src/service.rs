@@ -31,6 +31,7 @@ use crate::{
         FindNodeQueryConfig, PredicateQueryConfig, QueryId, QueryPool, QueryPoolState, TargetKey,
     },
     rpc,
+    socket::Ipv4Mapped,
 };
 use connectivity_state::{
     ConnectivityState, DURATION_UNTIL_NEXT_CONNECTIVITY_ATTEMPT, TimerFailure,
@@ -206,6 +207,8 @@ pub(crate) struct Service {
     event_stream: Option<mpsc::Sender<Event>>,
     /// Type of socket we are using
     ip_mode: IpMode,
+    /// How IPv4-mapped addresses are treated, given the sockets we are using.
+    ipv4_mapped: Ipv4Mapped,
     /// This stores information about whether we think we have open ports and if we are externally
     /// contactable or not. This decides if we should update our ENR or set it to None, if we are
     /// not contactable.
@@ -285,6 +288,7 @@ impl Service {
         };
 
         let ip_mode = IpMode::new_from_listen_config(&config.listen_config);
+        let ipv4_mapped = Ipv4Mapped::new(&config.listen_config);
 
         // build the session service
         let (handler_exit, handler_send, handler_recv) =
@@ -318,6 +322,7 @@ impl Service {
                     exit,
                     config: config.clone(),
                     ip_mode,
+                    ipv4_mapped,
                     connectivity_state,
                 };
 
@@ -1212,7 +1217,13 @@ impl Service {
     }
 
     /// Sends generic RPC requests. Each request gets added to known outputs, awaiting a response.
-    fn send_rpc_request(&mut self, active_request: ActiveRequest) {
+    fn send_rpc_request(&mut self, mut active_request: ActiveRequest) {
+        // A node can be given to us by an IPv4-mapped address. Which address its responses are
+        // attributed to, and therefore the one to send the request to, depends on our sockets.
+        active_request.contact = active_request
+            .contact
+            .map_socket_addr(|socket_addr| self.ipv4_mapped.contact_addr(socket_addr));
+
         // Generate a random rpc_id which is matched per node id
         let id = RequestId::random();
         let request: Request = Request {
