@@ -22,4 +22,6 @@ COPY seeds $SRC/seeds
 
 RUN cd $SRC/harness && cargo +1.95.0 fetch
 
-WORKDIR $SRC/harness
+# Not $SRC/harness: a source checkout given without a mount path is mounted at
+# WORKDIR, which would hide the harness. build.sh does its own cd.
+WORKDIR $SRC/discv5
