@@ -1,0 +1,10 @@
+[workspace]
+resolver = "2"
+members = ["crates/packet_kind_decode", "crates/ip_subnet_parse"]
+
+[profile.release]
+debug = 1
+debug-assertions = true
+overflow-checks = true
+# An unwinding panic is invisible to every engine; aborting makes it a crash.
+panic = "abort"

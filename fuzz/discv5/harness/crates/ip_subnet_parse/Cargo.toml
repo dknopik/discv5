@@ -1,0 +1,15 @@
+[package]
+name = "ffuzz-ip-subnet-parse"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "ffuzz_ip_subnet_parse"
+path = "src/lib.rs"
+crate-type = ["staticlib"]
+
+[dependencies]
+# The repository at the pinned commit; ffuzz's -source mounts the local
+# checkout and the Rust overlay patches this dependency to it.
+discv5 = { git = "https://github.com/dknopik/discv5", rev = "91d61d05e2141c043ef893de7eadc7123a46a6cb" }
